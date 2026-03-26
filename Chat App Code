@@ -1,0 +1,257 @@
+ChatHub.cs:
+
+using Microsoft.AspNetCore.SignalR;
+using ChatAppAPI.Data;
+using ChatAppAPI.Models;
+using System.Linq;
+using System.Threading.Tasks;
+using System;
+
+namespace ChatAppAPI.Hubs
+{
+    public class ChatHub : Hub
+    {
+        private readonly ChatAppDbContext _context;
+
+        public ChatHub(ChatAppDbContext context)
+        {
+            _context = context;
+        }
+
+        public async Task SendMessage(int senderId, int receiverId, string message)
+        {
+            var connections = _context.UserConnections
+                .Where(c => c.UserId == receiverId)
+                .ToList();
+
+            foreach (var conn in connections)
+            {
+                try
+                {
+                    await Clients.Client(conn.ConnectionId)
+                        .SendAsync("ReceiveMessage", senderId, receiverId, message);
+                }
+                catch
+                {
+                    _context.UserConnections.Remove(conn);
+                }
+            }
+
+            await _context.SaveChangesAsync();
+        }
+
+        public async Task Typing(int senderId, int receiverId)
+        {
+            var connections = _context.UserConnections
+                .Where(c => c.UserId == receiverId)
+                .ToList();
+
+            foreach (var conn in connections)
+            {
+                try
+                {
+                    await Clients.Client(conn.ConnectionId)
+                        .SendAsync("UserTyping", senderId);
+                }
+                catch
+                {
+                    _context.UserConnections.Remove(conn);
+                }
+            }
+
+            await _context.SaveChangesAsync();
+        }
+
+        // ✅ LOGOUT METHOD ADDED
+        public async Task Logout(int userId)
+        {
+            var connections = _context.UserConnections
+                .Where(c => c.UserId == userId)
+                .ToList();
+
+            if (connections.Any())
+            {
+                _context.UserConnections.RemoveRange(connections);
+                await _context.SaveChangesAsync();
+            }
+
+            await BroadcastOnlineUsers();
+        }
+
+        public override async Task OnConnectedAsync()
+        {
+            var httpContext = Context.GetHttpContext();
+
+            if (httpContext != null && httpContext.Request.Query.TryGetValue("userId", out var userIdStr)
+                && int.TryParse(userIdStr, out int userId))
+            {
+                var oldConnections = _context.UserConnections
+                    .Where(c => c.UserId == userId);
+
+                _context.UserConnections.RemoveRange(oldConnections);
+
+                _context.UserConnections.Add(new UserConnections
+                {
+                    ConnectionId = Context.ConnectionId,
+                    UserId = userId,
+                    IsOnline = true,
+                    CreatedAt = DateTime.UtcNow
+                });
+
+                await _context.SaveChangesAsync();
+
+                await BroadcastOnlineUsers();
+            }
+
+            await base.OnConnectedAsync();
+        }
+
+        public override async Task OnDisconnectedAsync(Exception? exception)
+        {
+            var connection = _context.UserConnections
+                .FirstOrDefault(c => c.ConnectionId == Context.ConnectionId);
+
+            if (connection != null)
+            {
+                _context.UserConnections.Remove(connection);
+                await _context.SaveChangesAsync();
+            }
+
+            await BroadcastOnlineUsers();
+
+            await base.OnDisconnectedAsync(exception);
+        }
+
+        private async Task BroadcastOnlineUsers()
+        {
+            var onlineUsers = _context.UserConnections
+                .Select(c => c.UserId)
+                .Distinct()
+                .ToList();
+
+            await Clients.All.SendAsync("OnlineUsers", onlineUsers);
+        }
+    }
+}
+
+
+Angular:
+
+chat-window.ts:
+
+import { Component, OnInit, OnChanges, Input, SimpleChanges, ElementRef, ViewChild } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { SignalrService } from '../../services/signalr';
+import { ChatService } from '../../services/chat';
+import { MessageInput } from '../message-input/message-input';
+
+@Component({
+  selector: 'app-chat-window',
+  standalone: true,
+  imports: [CommonModule, MessageInput],
+  templateUrl: './chat-window.html',
+  styleUrls: ['./chat-window.css']
+})
+export class ChatWindow implements OnInit, OnChanges {
+
+  @Input() selectedUserId: number | null = null;
+  @Input() selectedUserName: string = '';
+
+  messages: any[] = [];
+  typingUser: string = '';
+
+  currentUserId: number = Number(localStorage.getItem('userId'));
+
+  typingTimer: any;
+
+  @ViewChild('chatContainer') chatContainer!: ElementRef;
+
+  constructor(
+    private signalrService: SignalrService,
+    private chatService: ChatService
+  ) {}
+
+  async ngOnInit(): Promise<void> {
+    this.currentUserId = Number(localStorage.getItem('userId'));
+
+    await this.signalrService.startConnection(this.currentUserId);
+    this.setupListeners();
+  }
+
+  setupListeners() {
+
+    this.signalrService.receiveMessage((senderId, receiverId, message) => {
+
+      if (
+        (senderId === this.currentUserId && receiverId === this.selectedUserId) ||
+        (senderId === this.selectedUserId && receiverId === this.currentUserId)
+      ) {
+
+        this.messages.push({
+          user: senderId,
+          message: message,
+          time: new Date().toLocaleTimeString()
+        });
+
+        setTimeout(() => this.scrollToBottom(), 50);
+      }
+
+      this.typingUser = '';
+    });
+
+    this.signalrService.receiveTyping((userId: number) => {
+
+      if (!this.selectedUserId) return;
+
+      if (userId === this.selectedUserId) {
+
+        this.typingUser = "Typing...";
+
+        clearTimeout(this.typingTimer);
+
+        this.typingTimer = setTimeout(() => {
+          this.typingUser = '';
+        }, 1000);
+      }
+    });
+  }
+
+  addLocalMessage(msg: any) {
+    this.messages.push(msg);
+    setTimeout(() => this.scrollToBottom(), 50);
+  }
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['selectedUserId'] && this.selectedUserId) {
+      this.loadConversation(this.selectedUserId);
+    }
+  }
+
+  loadConversation(otherUserId: number) {
+    this.chatService
+      .getConversation(this.currentUserId, otherUserId)
+      .subscribe((data) => {
+        this.messages = data;
+        setTimeout(() => this.scrollToBottom(), 50);
+      });
+  }
+
+  scrollToBottom() {
+    if (this.chatContainer) {
+      this.chatContainer.nativeElement.scrollTop =
+        this.chatContainer.nativeElement.scrollHeight;
+    }
+  }
+
+  // ✅ Detect image
+  isImage(message: string): boolean {
+    if (!message) return false;
+    return message.match(/\.(jpeg|jpg|png|gif|webp)$/i) !== null;
+  }
+
+  // ✅ Detect other files
+  isFile(message: string): boolean {
+    if (!message) return false;
+    return message.match(/\.(pdf|doc|docx|xls|xlsx|txt|zip)$/i) !== null;
+  }
+}
